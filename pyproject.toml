@@ -1,0 +1,54 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "python-trino-client-otel-instrumentation"
+dynamic = ["version"]
+description = "Unofficial OpenTelemetry instrumentation for the Trino Python client"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = [
+  "opentelemetry-api >= 1.41",
+  "opentelemetry-instrumentation >= 0.62b0",
+  "opentelemetry-instrumentation-dbapi >= 0.62b0",
+  "wrapt >= 1.14",
+]
+
+[project.optional-dependencies]
+instruments = ["trino >= 0.330.0"]
+
+[project.entry-points.opentelemetry_instrumentor]
+trino = "trino_otel:TrinoInstrumentor"
+
+[dependency-groups]
+dev = [
+  "opentelemetry-instrumentation-requests >= 0.62b0",
+  "opentelemetry-sdk >= 1.41",
+  "pytest >= 8",
+  "ruff >= 0.9",
+  "sqlalchemy >= 2.0",
+  "trino >= 0.330.0",
+]
+
+[tool.hatch.version]
+path = "src/trino_otel/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trino_otel"]
+
+[tool.uv]
+prerelease = "allow"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: needs a running Trino server (set TRINO_HOST)"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]

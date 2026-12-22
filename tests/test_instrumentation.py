@@ -1,0 +1,175 @@
+from importlib.metadata import entry_points
+
+import pytest
+import trino.client
+import trino.dbapi
+import trino.exceptions
+from opentelemetry.instrumentation.requests import RequestsInstrumentor
+from opentelemetry.instrumentation.utils import suppress_instrumentation
+from opentelemetry.trace import SpanKind, StatusCode
+from sqlalchemy import create_engine, text
+
+from trino_otel import TrinoInstrumentor
+
+
+def traceparent(span):
+    return f"00-{span.context.trace_id:032x}-{span.context.span_id:016x}-01"
+
+
+def test_select(instrument, connect, server, exporter):
+    instrument()
+    cursor = connect().cursor()
+    cursor.execute("SELECT n FROM numbers")
+    assert cursor.fetchall() == [[1], [2]]
+
+    (span,) = exporter.get_finished_spans()  # polling adds no spans
+    assert span.name == "SELECT"
+    assert span.kind is SpanKind.CLIENT
+    assert span.attributes["db.system"] == "trino"
+    assert span.attributes["db.name"] == "iceberg"
+    assert span.attributes["db.namespace"] == "iceberg|sales"
+    assert span.attributes["db.user"] == "tester"
+    assert span.attributes["db.statement"] == "SELECT n FROM numbers"
+    assert span.attributes["trino.query_id"] == "query_1"
+    # The query was still running when execute() returned.
+    assert not [key for key in span.attributes if key.startswith("trino.stats.")]
+    assert server.posts[0][1]["traceparent"] == traceparent(span)
+
+
+def test_span_joins_the_callers_trace(instrument, connect, server, exporter, tracer_provider):
+    instrument()
+    with tracer_provider.get_tracer("app").start_as_current_span("job") as job:
+        connect().cursor().execute("SELECT 1")
+    span = exporter.get_finished_spans()[0]
+    assert span.parent.span_id == job.get_span_context().span_id
+    assert server.posts[0][1]["traceparent"] == traceparent(span)
+
+
+def test_finished_statement_records_stats(instrument, connect, exporter):
+    instrument()
+    connect().cursor().execute("INSERT INTO t VALUES 1, 2")
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["trino.stats.processed_rows"] == 7
+    assert span.attributes["trino.stats.cpu_time_ms"] == 3
+
+
+def test_failed_query(instrument, connect, exporter):
+    instrument()
+    with pytest.raises(trino.exceptions.TrinoUserError):
+        connect().cursor().execute("SELECT * FROM missing")
+    (span,) = exporter.get_finished_spans()
+    assert span.status.status_code is StatusCode.ERROR
+    assert span.attributes["trino.query_id"] == "query_1"
+    assert span.attributes["trino.error_name"] == "TABLE_NOT_FOUND"
+
+
+def test_previous_query_id_is_not_reused(instrument, connect, exporter):
+    instrument()
+    cursor = connect().cursor()
+    cursor.execute("INSERT INTO t VALUES 1")
+    with pytest.raises(trino.exceptions.NotSupportedError):
+        cursor.execute("INSERT INTO t VALUES ?", [object()])
+    first, second = exporter.get_finished_spans()
+    assert first.attributes["trino.query_id"] == "query_1"
+    assert "trino.query_id" not in second.attributes
+    assert "trino.stats.processed_rows" not in second.attributes
+
+
+def test_parameters(instrument, connect, server, exporter):
+    instrument()
+    connect().cursor().execute("SELECT n FROM t WHERE n = ?", [42])
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["db.statement"] == "SELECT n FROM t WHERE n = ?"
+    assert "42" not in str(dict(span.attributes))
+    assert "42" in server.posts[0][2]
+
+
+def test_executemany_is_one_span(instrument, connect, server, exporter):
+    instrument()
+    connect().cursor().executemany("INSERT INTO t VALUES ?", [[1], [2]])
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["trino.query_id"] == "query_2"
+    assert [post[1]["traceparent"] for post in server.posts] == [traceparent(span)] * 2
+
+
+def test_statement_can_be_left_out(instrument, connect, exporter):
+    instrument(capture_statement=False)
+    connect().cursor().execute("SELECT 'secret'")
+    (span,) = exporter.get_finished_spans()
+    assert span.name == "SELECT"
+    assert "secret" not in str(dict(span.attributes))
+    assert "db.statement" not in span.attributes
+
+
+def test_connection_without_catalog(instrument, connect, exporter):
+    instrument()
+    connect(catalog=None, schema=None).cursor().execute("SELECT 1")
+    (span,) = exporter.get_finished_spans()
+    assert "db.namespace" not in span.attributes
+
+
+def test_metrics_use_the_same_namespace(instrument, connect, metric_reader):
+    instrument()
+    connect().cursor().execute("INSERT INTO t VALUES 1, 2")
+    metrics = {
+        metric.name: metric
+        for resource in metric_reader.get_metrics_data().resource_metrics
+        for scope in resource.scope_metrics
+        for metric in scope.metrics
+    }
+    (point,) = metrics["db.client.operation.duration"].data.data_points
+    assert point.attributes["db.namespace"] == "iceberg|sales"
+
+
+def test_suppressed(instrument, connect, server, exporter):
+    instrument()
+    with suppress_instrumentation():
+        connect().cursor().execute("SELECT 1")
+    assert not exporter.get_finished_spans()
+    assert "traceparent" not in server.posts[0][1]
+
+
+def test_uninstrument(instrument, connect, server, exporter):
+    original_connect, original_post = trino.dbapi.connect, trino.client.TrinoRequest.post
+    instrument()
+    TrinoInstrumentor().uninstrument()
+    assert trino.dbapi.connect is original_connect
+    assert trino.client.TrinoRequest.post is original_post
+    connect().cursor().execute("SELECT 1")
+    assert not exporter.get_finished_spans()
+    assert "traceparent" not in server.posts[0][1]
+
+
+def test_sqlalchemy(instrument, server, exporter):
+    instrument()
+    engine = create_engine(
+        f"trino://tester@127.0.0.1:{server.server_port}/iceberg/sales",
+        connect_args={"legacy_prepared_statements": False},
+    )
+    with engine.connect() as connection:
+        rows = connection.execute(text("SELECT n FROM numbers")).fetchall()
+    engine.dispose()
+    assert [tuple(row) for row in rows] == [(1,), (2,)]
+    span = next(
+        s for s in exporter.get_finished_spans() if "numbers" in s.attributes["db.statement"]
+    )
+    assert span.attributes["db.namespace"] == "iceberg|sales"
+    assert span.attributes["trino.query_id"].startswith("query_")
+
+
+def test_alongside_requests_instrumentation(instrument, connect, server, exporter, tracer_provider):
+    RequestsInstrumentor().instrument(tracer_provider=tracer_provider)
+    try:
+        instrument()
+        connect().cursor().execute("SELECT 1")
+    finally:
+        RequestsInstrumentor().uninstrument()
+    query = next(s for s in exporter.get_finished_spans() if s.name == "SELECT")
+    http_post = next(s for s in exporter.get_finished_spans() if s.name == "POST")
+    assert http_post.parent.span_id == query.context.span_id
+    assert server.posts[0][1]["traceparent"] == traceparent(http_post)
+
+
+def test_entry_point():
+    (entry_point,) = entry_points(group="opentelemetry_instrumentor", name="trino")
+    assert entry_point.load() is TrinoInstrumentor

@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { python: "3.11", resolution: lowest-direct }
+          - { python: "3.11", resolution: highest }
+          - { python: "3.13", resolution: highest }
+          - { python: "3.14", resolution: highest }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: uv sync --resolution ${{ matrix.resolution }}
+      - run: uv pip list
+      - run: uv run --no-sync pytest -v
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - run: uvx ruff check .
+      - run: uvx ruff format --check .
+      - run: uv build
+
+  integration:
+    runs-on: ubuntu-latest
+    services:
+      trino:
+        image: trinodb/trino:latest
+        ports: ["8080:8080"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - run: uv sync
+      - name: Wait for Trino
+        run: timeout 180 sh -c 'until curl -sf localhost:8080/v1/info | grep -q "\"starting\":false"; do sleep 3; done'
+      - run: uv run --no-sync pytest -v -m integration
+        env:
+          TRINO_HOST: localhost
