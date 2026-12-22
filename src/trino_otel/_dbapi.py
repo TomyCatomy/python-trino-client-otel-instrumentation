@@ -50,6 +50,8 @@ class TrinoIntegration(DatabaseApiIntegration):
 
 
 class _TracedConnection(TracedConnectionProxy):
+    _self_db_api_integration: TrinoIntegration
+
     def cursor(self, *args: Any, **kwargs: Any):
         return _TracedCursor(
             self.__wrapped__.cursor(*args, **kwargs), self._self_db_api_integration
@@ -92,6 +94,8 @@ class _TracedCursor(TracedCursorProxy):
 
 
 class _TrinoCursorTracer(CursorTracer):
+    _db_api_integration: TrinoIntegration
+
     def get_statement(self, cursor, args):
         if not self._db_api_integration.capture_statement:
             return None  # the base class then leaves the attribute out

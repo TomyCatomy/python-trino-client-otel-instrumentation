@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Collection
-from typing import Any
+from typing import Any, cast
 
 import trino.client
 import trino.dbapi
@@ -25,6 +25,9 @@ from trino_otel._dbapi import TrinoIntegration
 from trino_otel.version import __version__
 
 __all__ = ["TrinoInstrumentor", "__version__"]
+
+# Upstream annotates the module and the factory too narrowly for how it uses them.
+_DBAPI = cast(Any, trino.dbapi)
 
 _CONNECTION_ATTRIBUTES = {
     "database": "catalog",
@@ -52,7 +55,7 @@ class TrinoInstrumentor(BaseInstrumentor):
         """
         dbapi.wrap_connect(
             "trino_otel",
-            trino.dbapi,
+            _DBAPI,
             "connect",
             "trino",
             connection_attributes=_CONNECTION_ATTRIBUTES,
@@ -63,16 +66,19 @@ class TrinoInstrumentor(BaseInstrumentor):
             enable_commenter=kwargs.get("enable_commenter", False),
             commenter_options=kwargs.get("commenter_options"),
             enable_attribute_commenter=kwargs.get("enable_attribute_commenter", False),
-            db_api_integration_factory=functools.partial(
-                TrinoIntegration,
-                capture_statement=kwargs.get("capture_statement", True),
-                capture_fetch=kwargs.get("capture_fetch", True),
+            db_api_integration_factory=cast(
+                Any,
+                functools.partial(
+                    TrinoIntegration,
+                    capture_statement=kwargs.get("capture_statement", True),
+                    capture_fetch=kwargs.get("capture_fetch", True),
+                ),
             ),
         )
         wrap_function_wrapper(trino.client, "TrinoRequest.post", _post_with_trace_context)
 
     def _uninstrument(self, **kwargs: Any) -> None:
-        dbapi.unwrap_connect(trino.dbapi, "connect")
+        dbapi.unwrap_connect(_DBAPI, "connect")
         unwrap(trino.client.TrinoRequest, "post")
 
 

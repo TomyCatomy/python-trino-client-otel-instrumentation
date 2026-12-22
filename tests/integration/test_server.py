@@ -31,6 +31,21 @@ pytestmark = [
 ]
 
 
+@pytest.fixture(scope="module", autouse=True)
+def server_ready():
+    """Trino can report itself healthy shortly before it has a node to run queries on."""
+    deadline = time.monotonic() + 60
+    while True:
+        try:
+            connection = trino.dbapi.connect(host=HOST, port=PORT, user="tester")
+            connection.cursor().execute("SELECT count(*) FROM tpch.tiny.nation").fetchall()
+            return
+        except trino.exceptions.Error:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(1)
+
+
 @pytest.fixture
 def connect():
     def _connect(**options):
@@ -55,17 +70,18 @@ def server_spans(trace_id):
     return [span for trace in response.json()["data"] for span in trace["spans"]]
 
 
-def wait_for_server_spans(trace_id, parent_id):
+def joined_by_server(query):
+    """Whether Trino reported spans below this query span, including its own query span."""
+    trace_id, parent_id = query.context.trace_id, format_span_id(query.context.span_id)
     deadline = time.monotonic() + 45
-    children = []
-    while not children and time.monotonic() < deadline:
+    while time.monotonic() < deadline:
+        spans = server_spans(trace_id)
+        has_child = any(ref["spanID"] == parent_id for span in spans for ref in span["references"])
+        values = [tag["value"] for span in spans for tag in span["tags"]]
+        if has_child and query.attributes["trino.query_id"] in values:
+            return True
         time.sleep(1)
-        children = [
-            span
-            for span in server_spans(trace_id)
-            if any(ref["spanID"] == format_span_id(parent_id) for ref in span["references"])
-        ]
-    return children
+    return False
 
 
 @pytest.mark.parametrize("params", [None, [5]])
@@ -90,10 +106,7 @@ def test_server_spans_join_the_trace(instrument, connect, exporter):
     cursor.execute("SELECT count(*) FROM nation")
     cursor.fetchall()
     query = exporter.get_finished_spans()[0]
-    children = wait_for_server_spans(query.context.trace_id, query.context.span_id)
-    assert children, "Trino reported no span under the client's query span"
-    tags = {tag["key"]: tag["value"] for span in children for tag in span["tags"]}
-    assert cursor.query_id in tags.values()
+    assert joined_by_server(query)
 
 
 def test_server_follows_the_clients_sampling(connect, exporter, instrument):
@@ -111,7 +124,7 @@ def test_server_follows_the_clients_sampling(connect, exporter, instrument):
     instrument()
     connect().cursor().execute("SELECT count(*) FROM region").fetchall()
     query = exporter.get_finished_spans()[0]
-    assert wait_for_server_spans(query.context.trace_id, query.context.span_id)
+    assert joined_by_server(query)
     assert not server_spans(unsampled_trace)
 
 

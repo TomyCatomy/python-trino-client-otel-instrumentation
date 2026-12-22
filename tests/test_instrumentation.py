@@ -13,6 +13,7 @@ from opentelemetry.trace import SpanKind, StatusCode
 from sqlalchemy import create_engine, text
 
 from trino_otel import TrinoInstrumentor
+from trino_otel._fetch import FetchIterator
 
 
 def ids(span):
@@ -126,7 +127,7 @@ def test_unsampled(connect, server):
         cursor = connect().cursor()
         cursor.execute("SELECT n FROM numbers")
         # No per-row cost for a trace nobody will see.
-        assert type(cursor._iterator).__module__.startswith("trino.")
+        assert not isinstance(cursor._iterator, FetchIterator)
         assert cursor.fetchall() == [[1], [2]]
     finally:
         TrinoInstrumentor().uninstrument()
