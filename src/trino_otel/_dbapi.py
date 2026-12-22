@@ -5,7 +5,7 @@ from __future__ import annotations
 import functools
 from typing import Any
 
-from opentelemetry import trace
+from opentelemetry import context, trace
 from opentelemetry.instrumentation.dbapi import (
     CursorTracer,
     DatabaseApiIntegration,
@@ -14,25 +14,26 @@ from opentelemetry.instrumentation.dbapi import (
 )
 from opentelemetry.instrumentation.utils import is_instrumentation_enabled
 
-DB_NAMESPACE = "db.namespace"
-TRINO_QUERY_ID = "trino.query_id"
-TRINO_ERROR_NAME = "trino.error_name"
-
-# Keys of the ``stats`` object in Trino's client protocol.
-_STATS_ATTRIBUTES = {
-    "queuedTimeMillis": "trino.stats.queued_time_ms",
-    "elapsedTimeMillis": "trino.stats.elapsed_time_ms",
-    "cpuTimeMillis": "trino.stats.cpu_time_ms",
-    "processedRows": "trino.stats.processed_rows",
-    "processedBytes": "trino.stats.processed_bytes",
-    "peakMemoryBytes": "trino.stats.peak_memory_bytes",
-}
+from trino_otel._attributes import (
+    DB_NAMESPACE,
+    QUERY_ID,
+    error_attributes,
+    stats_attributes,
+)
+from trino_otel._fetch import end_fetch, trace_fetch
 
 
 class TrinoIntegration(DatabaseApiIntegration):
-    def __init__(self, *args: Any, capture_statement: bool = True, **kwargs: Any) -> None:
+    def __init__(
+        self,
+        *args: Any,
+        capture_statement: bool = True,
+        capture_fetch: bool = True,
+        **kwargs: Any,
+    ) -> None:
         super().__init__(*args, **kwargs)
         self.capture_statement = capture_statement
+        self.capture_fetch = capture_fetch
         self.namespace = ""
 
     def wrapped_connection(self, connect_method, args, kwargs):
@@ -61,6 +62,34 @@ class _TracedCursor(TracedCursorProxy):
         # The base class has no hook for choosing the tracer, so replace it.
         self._self_cursor_tracer = _TrinoCursorTracer(integration)
 
+    # Trino's execute methods return the cursor. Return this proxy instead, so
+    # that cursor.execute(...).close() is still traced.
+    def execute(self, *args: Any, **kwargs: Any):
+        result = super().execute(*args, **kwargs)
+        return self if result is self.__wrapped__ else result
+
+    def executemany(self, *args: Any, **kwargs: Any):
+        result = super().executemany(*args, **kwargs)
+        return self if result is self.__wrapped__ else result
+
+    def cancel(self) -> None:
+        try:
+            self.__wrapped__.cancel()
+        finally:
+            end_fetch(self.__wrapped__)
+
+    def close(self) -> None:
+        try:
+            self.__wrapped__.close()
+        finally:
+            end_fetch(self.__wrapped__)
+
+    def __exit__(self, *args: Any) -> None:
+        try:
+            self.__wrapped__.__exit__(*args)
+        finally:
+            end_fetch(self.__wrapped__)
+
 
 class _TrinoCursorTracer(CursorTracer):
     def get_statement(self, cursor, args):
@@ -84,38 +113,42 @@ class _TrinoCursorTracer(CursorTracer):
         def run(*run_args: Any, **run_kwargs: Any):
             # The base class calls this with the query span as the current span.
             span = trace.get_current_span()
+            end_fetch(cursor)  # executing again discards the previous results
             previous_query_id = cursor.query_id
             error = None
             try:
-                return query_method(*run_args, **run_kwargs)
+                result = query_method(*run_args, **run_kwargs)
             except Exception as exc:
                 error = exc
                 raise
             finally:
                 if span.is_recording():
                     span.set_attributes(_query_attributes(cursor, previous_query_id, error))
+            if span.is_recording() and self._db_api_integration.capture_fetch:
+                self._trace_fetch(cursor)
+            return result
 
         return super().traced_execution(cursor, run, *args, **kwargs)
 
+    def _trace_fetch(self, cursor) -> None:
+        integration = self._db_api_integration
+        attributes = {QUERY_ID: cursor.query_id, DB_NAMESPACE: integration.namespace}
+        trace_fetch(
+            cursor,
+            integration._tracer,
+            context.get_current(),
+            {key: value for key, value in attributes.items() if value},
+        )
+
 
 def _query_attributes(cursor, previous_query_id, error) -> dict[str, Any]:
-    attributes: dict[str, Any] = {}
-    error_name = getattr(error, "error_name", None)
-    if error_name:
-        attributes[TRINO_ERROR_NAME] = error_name
-
+    attributes = error_attributes(error)
     # A cursor keeps its last query, so if this call failed before submitting
     # anything, cursor.query_id still belongs to the previous one.
     is_new_query = cursor.query_id is not None and cursor.query_id != previous_query_id
     query_id = getattr(error, "query_id", None) or (cursor.query_id if is_new_query else None)
     if query_id:
-        attributes[TRINO_QUERY_ID] = query_id
-
-    # execute() returns once the first rows arrive. Stats are still moving then,
-    # so only record them if the query is already done.
-    stats = (cursor.stats or {}) if is_new_query else {}
-    if stats.get("state") == "FINISHED":
-        for key, name in _STATS_ATTRIBUTES.items():
-            if stats.get(key) is not None:
-                attributes[name] = stats[key]
+        attributes[QUERY_ID] = query_id
+    if is_new_query:
+        attributes.update(stats_attributes(cursor.stats))
     return attributes

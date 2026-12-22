@@ -25,6 +25,9 @@ def test_real_server(instrument, exporter, params):
     cursor.execute(f"SELECT count(*) FROM nation{where}", params)
     assert cursor.fetchall() == [[5 if params else 25]]
 
-    (span,) = exporter.get_finished_spans()
+    span, fetch = exporter.get_finished_spans()
+    assert fetch.attributes["trino.fetch.rows"] == 1
+    assert fetch.attributes["trino.fetch.exhausted"] is True
+    assert "trino.stats.elapsed_time_ms" in fetch.attributes
     assert span.attributes["trino.query_id"] == cursor.query_id
     assert span.attributes["db.namespace"] == "tpch|tiny"

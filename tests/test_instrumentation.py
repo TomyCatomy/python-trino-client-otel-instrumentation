@@ -27,7 +27,8 @@ def test_select(instrument, connect, server, exporter):
     cursor.execute("SELECT n FROM numbers")
     assert cursor.fetchall() == [[1], [2]]
 
-    (span,) = exporter.get_finished_spans()  # polling adds no spans
+    span, fetch = exporter.get_finished_spans()  # polling adds no spans
+    assert fetch.name == "fetch"
     assert span.name == "SELECT"
     assert span.kind is SpanKind.CLIENT
     assert span.attributes["db.system"] == "trino"
@@ -160,10 +161,19 @@ def test_sqlalchemy(instrument, server, exporter):
     engine.dispose()
     assert [tuple(row) for row in rows] == [(1,), (2,)]
     span = next(
-        s for s in exporter.get_finished_spans() if "numbers" in s.attributes["db.statement"]
+        s
+        for s in exporter.get_finished_spans()
+        if "numbers" in s.attributes.get("db.statement", "")
     )
     assert span.attributes["db.namespace"] == "iceberg|sales"
     assert span.attributes["trino.query_id"].startswith("query_")
+    fetch = next(
+        s
+        for s in exporter.get_finished_spans()
+        if s.name == "fetch" and s.parent.span_id == span.context.span_id
+    )
+    assert fetch.attributes["trino.fetch.rows"] == 2
+    assert fetch.attributes["trino.fetch.exhausted"] is True
 
 
 def test_alongside_requests_instrumentation(instrument, connect, server, exporter, tracer_provider):

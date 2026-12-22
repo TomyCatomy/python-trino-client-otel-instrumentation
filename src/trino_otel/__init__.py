@@ -45,6 +45,7 @@ class TrinoInstrumentor(BaseInstrumentor):
 
         tracer_provider, meter_provider: default to the global providers.
         capture_statement: record the SQL text on spans (default True).
+        capture_fetch: trace reading the results in a separate span (default True).
         capture_parameters: record query parameters (default False).
         enable_commenter, commenter_options, enable_attribute_commenter:
             passed through to the DB-API instrumentation's SQLCommenter support.
@@ -65,6 +66,7 @@ class TrinoInstrumentor(BaseInstrumentor):
             db_api_integration_factory=functools.partial(
                 TrinoIntegration,
                 capture_statement=kwargs.get("capture_statement", True),
+                capture_fetch=kwargs.get("capture_fetch", True),
             ),
         )
         wrap_function_wrapper(trino.client, "TrinoRequest.post", _post_with_trace_context)
