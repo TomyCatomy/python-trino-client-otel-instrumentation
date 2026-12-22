@@ -87,11 +87,11 @@ def test_previous_query_id_is_not_reused(instrument, connect, exporter):
 
 def test_parameters(instrument, connect, server, exporter):
     instrument()
-    connect().cursor().execute("SELECT n FROM t WHERE n = ?", [42])
+    connect().cursor().execute("SELECT n FROM t WHERE n = ?", ["private-value"])
     (span,) = exporter.get_finished_spans()
     assert span.attributes["db.statement"] == "SELECT n FROM t WHERE n = ?"
-    assert "42" not in str(dict(span.attributes))
-    assert "42" in server.posts[0][2]
+    assert "private-value" not in str(dict(span.attributes))
+    assert "private-value" in server.posts[0][2]
 
 
 def test_parameters_can_be_captured(instrument, connect, exporter):
