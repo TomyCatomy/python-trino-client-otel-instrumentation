@@ -1,4 +1,4 @@
-from importlib.metadata import entry_points
+from importlib.metadata import entry_points, version
 
 import pytest
 import trino.client
@@ -12,8 +12,13 @@ from sqlalchemy import create_engine, text
 from trino_otel import TrinoInstrumentor
 
 
-def traceparent(span):
-    return f"00-{span.context.trace_id:032x}-{span.context.span_id:016x}-01"
+def ids(span):
+    return f"{span.context.trace_id:032x}", f"{span.context.span_id:016x}"
+
+
+def sent_ids(post):
+    """Trace and span IDs a request carried. The flags vary between SDK versions."""
+    return tuple(post[1]["traceparent"].split("-")[1:3])
 
 
 def test_select(instrument, connect, server, exporter):
@@ -33,7 +38,7 @@ def test_select(instrument, connect, server, exporter):
     assert span.attributes["trino.query_id"] == "query_1"
     # The query was still running when execute() returned.
     assert not [key for key in span.attributes if key.startswith("trino.stats.")]
-    assert server.posts[0][1]["traceparent"] == traceparent(span)
+    assert sent_ids(server.posts[0]) == ids(span)
 
 
 def test_span_joins_the_callers_trace(instrument, connect, server, exporter, tracer_provider):
@@ -42,7 +47,7 @@ def test_span_joins_the_callers_trace(instrument, connect, server, exporter, tra
         connect().cursor().execute("SELECT 1")
     span = exporter.get_finished_spans()[0]
     assert span.parent.span_id == job.get_span_context().span_id
-    assert server.posts[0][1]["traceparent"] == traceparent(span)
+    assert sent_ids(server.posts[0]) == ids(span)
 
 
 def test_finished_statement_records_stats(instrument, connect, exporter):
@@ -89,7 +94,7 @@ def test_executemany_is_one_span(instrument, connect, server, exporter):
     connect().cursor().executemany("INSERT INTO t VALUES ?", [[1], [2]])
     (span,) = exporter.get_finished_spans()
     assert span.attributes["trino.query_id"] == "query_2"
-    assert [post[1]["traceparent"] for post in server.posts] == [traceparent(span)] * 2
+    assert [sent_ids(post) for post in server.posts] == [ids(span)] * 2
 
 
 def test_statement_can_be_left_out(instrument, connect, exporter):
@@ -108,6 +113,10 @@ def test_connection_without_catalog(instrument, connect, exporter):
     assert "db.namespace" not in span.attributes
 
 
+@pytest.mark.skipif(
+    int(version("opentelemetry-instrumentation-dbapi").split(".")[1].split("b")[0]) < 67,
+    reason="metrics are opt-in before 0.67b0",
+)
 def test_metrics_use_the_same_namespace(instrument, connect, metric_reader):
     instrument()
     connect().cursor().execute("INSERT INTO t VALUES 1, 2")
@@ -167,7 +176,7 @@ def test_alongside_requests_instrumentation(instrument, connect, server, exporte
     query = next(s for s in exporter.get_finished_spans() if s.name == "SELECT")
     http_post = next(s for s in exporter.get_finished_spans() if s.name == "POST")
     assert http_post.parent.span_id == query.context.span_id
-    assert server.posts[0][1]["traceparent"] == traceparent(http_post)
+    assert sent_ids(server.posts[0]) == ids(http_post)
 
 
 def test_entry_point():

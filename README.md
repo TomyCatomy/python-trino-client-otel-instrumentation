@@ -75,6 +75,8 @@ These come on top of the DB-API instrumentation's own attributes:
 
 The `trino.*` names are this project's own, not semantic conventions.
 
+Query metrics come from the DB-API instrumentation, which emits them by default from 0.67b0.
+
 ## Limitations
 
 - **Spans cover `execute()`, not fetching.** Trino streams results, so `execute()` can return
