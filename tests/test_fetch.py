@@ -2,7 +2,10 @@ import pytest
 import trino.client
 import trino.dbapi
 import trino.exceptions
+from opentelemetry.context import Context
 from opentelemetry.trace import StatusCode
+
+from trino_otel._fetch import FetchIterator, end_fetch, trace_fetch
 
 SELECT = "SELECT n FROM numbers"
 
@@ -169,3 +172,44 @@ def test_execute_returns_the_traced_cursor(instrument, connect):
     instrument()
     cursor = connect().cursor()
     assert cursor.execute(SELECT) is cursor
+
+
+def test_reading_on_after_an_error(tracer_provider, exporter):
+    """Trino's client can resume after a failed download, so the wrapper must too."""
+
+    class Flaky:
+        results = [[1], ConnectionError("download failed"), [2]]
+
+        def __next__(self):
+            if not self.results:
+                raise StopIteration
+            result = self.results.pop(0)
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+    class Query:
+        stats = None
+
+    rows = FetchIterator(Flaky(), Query(), tracer_provider.get_tracer("test"), Context(), {})
+    assert next(rows) == [1]
+    with pytest.raises(ConnectionError):
+        next(rows)
+    assert next(rows) == [2]
+    with pytest.raises(StopIteration):
+        next(rows)
+    (fetch,) = fetch_spans(exporter)
+    assert fetch.attributes["trino.fetch.rows"] == 1
+
+
+@pytest.mark.parametrize("missing", ["_query", "_iterator"])
+def test_renamed_private_attributes_do_not_break_queries(tracer_provider, missing):
+    class RenamedCursor:
+        _query = object()
+        _iterator = iter([[1]])
+
+    delattr(RenamedCursor, missing)
+    cursor = RenamedCursor()
+    trace_fetch(cursor, tracer_provider.get_tracer("test"), Context(), {})
+    end_fetch(cursor)
+    assert not isinstance(getattr(cursor, "_iterator", None), FetchIterator)

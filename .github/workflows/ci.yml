@@ -34,7 +34,7 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: uv sync --resolution ${{ matrix.resolution }}
       - run: uv pip list
-      - run: uv run --no-sync pytest -v
+      - run: uv run --no-sync pytest -v --cov=trino_otel --cov-branch
 
   lint:
     runs-on: ubuntu-latest

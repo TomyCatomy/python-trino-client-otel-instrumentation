@@ -30,6 +30,7 @@ dev = [
   "opentelemetry-instrumentation-requests >= 0.63b0",
   "opentelemetry-sdk >= 1.42",
   "pytest >= 8",
+  "pytest-cov >= 6",
   "ruff >= 0.9",
   "sqlalchemy >= 2.0",
   "trino >= 0.330.0",
@@ -44,6 +45,10 @@ packages = ["src/trino_otel"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["integration: needs a running Trino server (set TRINO_HOST)"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 95
 
 [tool.mypy]
 files = ["src"]

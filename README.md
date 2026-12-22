@@ -112,6 +112,7 @@ Query metrics come from the DB-API instrumentation, which emits them by default 
 - **After a failed read, the `fetch` span has ended.** Rows from a retry aren't counted.
 - **`db.namespace` is the connection's default**, not the tables a query touches. It doesn't
   follow `USE` statements.
+- **`cursor.describe()` isn't traced**, nor are transaction start, commit and rollback.
 - **`executemany()` is one span**, with the query ID of the last statement.
 - **`capture_statement=False` doesn't filter error messages**, which can quote parts of the SQL.
 - **SQLAlchemy** works through the same hook. Enabling
