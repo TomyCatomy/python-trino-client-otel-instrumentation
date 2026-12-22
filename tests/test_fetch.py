@@ -1,6 +1,8 @@
 import time
 
 import pytest
+import trino.client
+import trino.dbapi
 import trino.exceptions
 from opentelemetry.trace import StatusCode
 
@@ -67,7 +69,15 @@ def test_a_slow_reader_is_not_counted_as_waiting(instrument, connect, exporter):
     assert fetch.attributes["trino.fetch.wait_ms"] < 200
 
 
-@pytest.mark.parametrize("how", ["close", "cancel", "with", "drop", "execute"])
+needs_context_manager = pytest.mark.skipif(
+    not hasattr(trino.dbapi.Cursor, "__enter__"), reason="cursors can't be used with `with`"
+)
+
+
+@pytest.mark.parametrize(
+    "how",
+    ["close", "cancel", pytest.param("with", marks=needs_context_manager), "drop", "execute"],
+)
 def test_partly_read_results(instrument, connect, exporter, how):
     instrument()
     cursor = connect().cursor()
@@ -105,6 +115,9 @@ def test_error_while_reading(instrument, connect, exporter):
     assert [event.name for event in fetch.events] == ["exception"]
 
 
+@pytest.mark.skipif(
+    not hasattr(trino.client, "SegmentIterator"), reason="the client has no spooling support"
+)
 def test_spooled_results(instrument, connect, exporter):
     instrument()
     cursor = connect().cursor()
