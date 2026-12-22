@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.2.0 (unreleased)
+## 0.2.0
 
 - Trace reading results in a separate `fetch` span. Turn it off with `capture_fetch=False`.
 - Record final query stats for `SELECT` queries, on the `fetch` span.

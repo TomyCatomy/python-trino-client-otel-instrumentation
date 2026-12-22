@@ -18,10 +18,8 @@ This is an unofficial project, not affiliated with OpenTelemetry or Trino.
 
 ## Install
 
-Not on PyPI yet, so install from GitHub:
-
 ```bash
-pip install "git+https://github.com/TomyCatomy/python-trino-client-otel-instrumentation"
+pip install python-trino-client-otel-instrumentation
 ```
 
 ## Use
@@ -137,6 +135,11 @@ TRINO_HOST=localhost TRINO_SPOOLING=true uv run pytest -m integration
 
 CI runs them against Trino 440, 476 and the latest release, with the oldest and newest supported
 client. It also runs weekly, to catch upstream releases that break something.
+
+### Releasing
+
+1. Update `src/trino_otel/version.py` and `CHANGELOG.md`, and merge.
+2. Publish a GitHub release tagged `v<version>`. That runs the tests and uploads to PyPI.
 
 ## License
 

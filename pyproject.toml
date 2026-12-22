@@ -10,12 +10,32 @@ readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.10"
+authors = [{ name = "TomyCatomy" }]
+keywords = ["opentelemetry", "trino", "tracing", "observability"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: Database",
+  "Topic :: System :: Monitoring",
+  "Typing :: Typed",
+]
 dependencies = [
   "opentelemetry-api >= 1.42",
   "opentelemetry-instrumentation >= 0.63b0",
   "opentelemetry-instrumentation-dbapi >= 0.63b0",
   "wrapt >= 1.14",
 ]
+
+[project.urls]
+Repository = "https://github.com/TomyCatomy/python-trino-client-otel-instrumentation"
+Changelog = "https://github.com/TomyCatomy/python-trino-client-otel-instrumentation/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 instruments = ["trino >= 0.330.0"]
