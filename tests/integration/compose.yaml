@@ -1,0 +1,31 @@
+# Trino with tracing, a Jaeger to receive its spans, and S3 storage for spooled results.
+#
+#   docker compose -f tests/integration/compose.yaml up -d --wait
+#
+# TRINO_VERSION     image tag (default: latest)
+# TRINO_CONFIG      a file in trino/, because settings differ between releases: "440" (no
+#                   spooling), "476" (old exporter setting) or "current" (default)
+# RETRIEVAL_MODE    how clients download spooled results: "coordinator_proxy" (default), or
+#                   "storage" for direct downloads, which needs `127.0.0.1 localstack` in /etc/hosts
+services:
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    ports: ["16686:16686"]
+
+  localstack:
+    image: localstack/localstack:4.14.0
+    environment:
+      SERVICES: s3
+    ports: ["4566:4566"]
+    volumes:
+      - ./create-bucket.sh:/etc/localstack/init/ready.d/create-bucket.sh:ro
+
+  trino:
+    image: trinodb/trino:${TRINO_VERSION:-latest}
+    depends_on: [jaeger, localstack]
+    environment:
+      RETRIEVAL_MODE: ${RETRIEVAL_MODE:-coordinator_proxy}
+    ports: ["8080:8080"]
+    volumes:
+      - ./trino/${TRINO_CONFIG:-current}.properties:/etc/trino/config.properties:ro
+      - ./trino/spooling-manager.properties:/etc/trino/spooling-manager.properties:ro

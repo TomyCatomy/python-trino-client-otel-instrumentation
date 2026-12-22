@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from importlib.metadata import entry_points, version
 
 import pytest
@@ -6,10 +7,13 @@ import trino.dbapi
 import trino.exceptions
 from opentelemetry.instrumentation.requests import RequestsInstrumentor
 from opentelemetry.instrumentation.utils import suppress_instrumentation
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.sampling import ALWAYS_OFF
 from opentelemetry.trace import SpanKind, StatusCode
 from sqlalchemy import create_engine, text
 
 from trino_otel import TrinoInstrumentor
+from trino_otel._fetch import FetchIterator
 
 
 def ids(span):
@@ -27,7 +31,8 @@ def test_select(instrument, connect, server, exporter):
     cursor.execute("SELECT n FROM numbers")
     assert cursor.fetchall() == [[1], [2]]
 
-    (span,) = exporter.get_finished_spans()  # polling adds no spans
+    span, fetch = exporter.get_finished_spans()  # polling adds no spans
+    assert fetch.name == "fetch"
     assert span.name == "SELECT"
     assert span.kind is SpanKind.CLIENT
     assert span.attributes["db.system"] == "trino"
@@ -82,11 +87,74 @@ def test_previous_query_id_is_not_reused(instrument, connect, exporter):
 
 def test_parameters(instrument, connect, server, exporter):
     instrument()
-    connect().cursor().execute("SELECT n FROM t WHERE n = ?", [42])
+    connect().cursor().execute("SELECT n FROM t WHERE n = ?", ["private-value"])
     (span,) = exporter.get_finished_spans()
     assert span.attributes["db.statement"] == "SELECT n FROM t WHERE n = ?"
-    assert "42" not in str(dict(span.attributes))
-    assert "42" in server.posts[0][2]
+    assert "private-value" not in str(dict(span.attributes))
+    assert "private-value" in server.posts[0][2]
+
+
+def test_parameters_can_be_captured(instrument, connect, exporter):
+    instrument(capture_parameters=True)
+    connect().cursor().execute("SELECT n FROM t WHERE n = ?", [42])
+    (span,) = exporter.get_finished_spans()
+    assert span.attributes["db.statement.parameters"] == "[42]"
+
+
+def test_legacy_prepared_statements(instrument, connect, server, exporter):
+    instrument()
+    connect(legacy_prepared_statements=True).cursor().execute("SELECT n FROM t WHERE n = ?", [42])
+    (span,) = exporter.get_finished_spans()
+    assert [post[2].split()[0] for post in server.posts] == ["PREPARE", "EXECUTE", "DEALLOCATE"]
+    assert [sent_ids(post) for post in server.posts] == [ids(span)] * 3
+    assert span.attributes["trino.query_id"] == "query_2"  # the EXECUTE
+    assert span.attributes["db.statement"] == "SELECT n FROM t WHERE n = ?"
+
+
+def test_sqlcommenter(instrument, connect, server, exporter):
+    instrument(enable_commenter=True)
+    connect().cursor().execute("SELECT 1")
+    (span,) = exporter.get_finished_spans()
+    sent = server.posts[0][2]
+    assert sent.startswith("SELECT 1 /*")
+    assert ids(span)[0] in sent
+    assert span.attributes["db.statement"] == "SELECT 1"
+
+
+def test_unsampled(connect, server):
+    TrinoInstrumentor().instrument(tracer_provider=TracerProvider(sampler=ALWAYS_OFF))
+    try:
+        cursor = connect().cursor()
+        cursor.execute("SELECT n FROM numbers")
+        # No per-row cost for a trace nobody will see.
+        assert not isinstance(cursor._iterator, FetchIterator)
+        assert cursor.fetchall() == [[1], [2]]
+    finally:
+        TrinoInstrumentor().uninstrument()
+    # Trino is told not to sample either.
+    assert int(server.posts[0][1]["traceparent"][-2:], 16) & 1 == 0
+
+
+def test_threads_do_not_mix(instrument, connect, server, exporter):
+    instrument()
+
+    def run(number):
+        cursor = connect().cursor()
+        cursor.execute(f"SELECT {number}")
+        cursor.fetchall()
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(run, range(40)))
+
+    spans = exporter.get_finished_spans()
+    queries = {span.context.span_id: span for span in spans if span.name == "SELECT"}
+    fetches = [span for span in spans if span.name == "fetch"]
+    assert len(queries) == len(fetches) == 40
+    for fetch in fetches:
+        query = queries[fetch.parent.span_id]
+        assert fetch.attributes["trino.query_id"] == query.attributes["trino.query_id"]
+    sent = {post[2]: sent_ids(post) for post in server.posts}
+    assert sent == {span.attributes["db.statement"]: ids(span) for span in queries.values()}
 
 
 def test_executemany_is_one_span(instrument, connect, server, exporter):
@@ -160,10 +228,19 @@ def test_sqlalchemy(instrument, server, exporter):
     engine.dispose()
     assert [tuple(row) for row in rows] == [(1,), (2,)]
     span = next(
-        s for s in exporter.get_finished_spans() if "numbers" in s.attributes["db.statement"]
+        s
+        for s in exporter.get_finished_spans()
+        if "numbers" in s.attributes.get("db.statement", "")
     )
     assert span.attributes["db.namespace"] == "iceberg|sales"
     assert span.attributes["trino.query_id"].startswith("query_")
+    fetch = next(
+        s
+        for s in exporter.get_finished_spans()
+        if s.name == "fetch" and s.parent.span_id == span.context.span_id
+    )
+    assert fetch.attributes["trino.fetch.rows"] == 2
+    assert fetch.attributes["trino.fetch.exhausted"] is True
 
 
 def test_alongside_requests_instrumentation(instrument, connect, server, exporter, tracer_provider):

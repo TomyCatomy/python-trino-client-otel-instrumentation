@@ -1,0 +1,47 @@
+name: Release
+
+# Publishes to PyPI when a GitHub release is published. Uses trusted publishing, so there is no
+# token to store: PyPI must list this repository, workflow and environment as a publisher.
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - name: Check that the tag matches the package version
+        run: |
+          version="$(uvx hatch version)"
+          test "$TAG" = "v$version" || { echo "Tag $TAG does not match version $version"; exit 1; }
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+      - run: uv sync
+      - run: uv run --no-sync pytest
+      - run: uv build
+      - run: uvx twine check --strict dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  # Separate from the build, so only this job can request PyPI credentials.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

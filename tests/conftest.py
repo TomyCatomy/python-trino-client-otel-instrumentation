@@ -1,5 +1,6 @@
 """A small HTTP server that speaks enough of Trino's client protocol for tests."""
 
+import base64
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -28,6 +29,7 @@ class FakeTrino(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.requests = []  # (method, headers, body)
         self.queries = 0
+        self.before_last_page = lambda: None  # called before the last page of a SELECT
 
     @property
     def posts(self):
@@ -58,14 +60,15 @@ class Handler(BaseHTTPRequestHandler):
         self.server.requests.append(("POST", self.headers, sql))
         self.server.queries += 1
         query_id = f"query_{self.server.queries}"
-        kind = "fail" if "missing" in sql else "insert" if "INSERT" in sql else "select"
+        kinds = {"missing": "fail", "INSERT": "insert", "spooled": "spooled", "broken": "broken"}
+        kind = next((kind for word, kind in kinds.items() if word in sql), "select")
         self.reply(self.server.page(query_id, "QUEUED", nextUri=self.next_uri(kind, query_id, 1)))
 
     def do_GET(self):
         self.server.requests.append(("GET", self.headers, ""))
         _, kind, query_id, step = self.path.split("/")
         page = self.server.page
-        if kind == "fail":
+        if kind == "fail" or (kind == "broken" and step == "2"):
             error = {
                 "message": "Table missing",
                 "errorCode": 46,
@@ -75,6 +78,12 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(page(query_id, "FAILED", error=error))
         elif kind == "insert":
             self.reply(page(query_id, "FINISHED", updateType="INSERT", updateCount=2))
+        elif kind == "spooled":
+            data = base64.b64encode(b"[[1], [2], [3]]").decode()
+            metadata = {"rowOffset": 0, "rowsCount": 3, "segmentSize": 15}
+            segment = {"type": "inline", "data": data, "metadata": metadata}
+            rows = {"encoding": "json", "segments": [segment]}
+            self.reply(page(query_id, "FINISHED", columns=[COLUMN], data=rows))
         elif step == "1":
             self.reply(
                 page(
@@ -86,6 +95,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             )
         else:
+            self.server.before_last_page()
             self.reply(page(query_id, "FINISHED", columns=[COLUMN], data=[[2]]))
 
     def do_DELETE(self):
