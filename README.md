@@ -52,6 +52,14 @@ tracing.enabled=true
 otel.exporter.endpoint=http://collector.example.com:4317
 ```
 
+### Sampling and baggage
+
+Trino's sampler follows the caller's decision. Once this package sends the trace context, a query
+from an unsampled trace isn't traced by Trino either, whatever sampling ratio the server has.
+
+The trace context goes through your configured propagators. By default those include W3C baggage,
+so any baggage your app sets is sent to Trino too.
+
 ### Options
 
 Pass these to `instrument()`:
@@ -118,12 +126,16 @@ uv sync
 uv run pytest
 ```
 
-Integration tests run when `TRINO_HOST` is set:
+The integration tests need Docker. This starts Trino, Jaeger for its spans, and S3 storage for
+spooled results:
 
 ```bash
-docker run -d -p 8080:8080 trinodb/trino
-TRINO_HOST=localhost uv run pytest -m integration
+docker compose -f tests/integration/compose.yaml up -d --wait
+TRINO_HOST=localhost TRINO_SPOOLING=true uv run pytest -m integration
 ```
+
+CI runs them against Trino 440, 476 and the latest release, with the oldest and newest supported
+client. It also runs weekly, to catch upstream releases that break something.
 
 ## License
 

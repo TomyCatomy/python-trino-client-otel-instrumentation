@@ -3,7 +3,6 @@
 import base64
 import json
 import threading
-import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -30,7 +29,7 @@ class FakeTrino(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.requests = []  # (method, headers, body)
         self.queries = 0
-        self.delay = 0  # seconds before the last page of a SELECT
+        self.before_last_page = lambda: None  # called before the last page of a SELECT
 
     @property
     def posts(self):
@@ -96,7 +95,7 @@ class Handler(BaseHTTPRequestHandler):
                 )
             )
         else:
-            time.sleep(self.server.delay)
+            self.server.before_last_page()
             self.reply(page(query_id, "FINISHED", columns=[COLUMN], data=[[2]]))
 
     def do_DELETE(self):

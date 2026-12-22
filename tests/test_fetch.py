@@ -1,5 +1,3 @@
-import time
-
 import pytest
 import trino.client
 import trino.dbapi
@@ -15,6 +13,29 @@ def fetch_spans(exporter):
 
 def seconds(span):
     return (span.end_time - span.start_time) / 1e9
+
+
+class FakeClock:
+    """Stands in for the ``time`` module, so tests don't depend on real delays."""
+
+    def __init__(self):
+        self.now = 1_000_000_000
+
+    def advance(self, seconds):
+        self.now += int(seconds * 1e9)
+
+    def perf_counter_ns(self):
+        return self.now
+
+    def time_ns(self):
+        return self.now
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr("trino_otel._fetch.time", clock)
+    return clock
 
 
 @pytest.mark.parametrize(
@@ -46,27 +67,26 @@ def test_reading_everything(instrument, connect, exporter, read):
     assert fetch.attributes["trino.stats.processed_rows"] == 7
 
 
-def test_waiting_for_trino_is_measured(instrument, connect, server, exporter):
-    server.delay = 0.3
+def test_waiting_for_trino_is_measured(instrument, connect, server, exporter, clock):
+    server.before_last_page = lambda: clock.advance(3)
     instrument()
     cursor = connect().cursor()
     cursor.execute(SELECT)
     cursor.fetchall()
-    query, fetch = exporter.get_finished_spans()
-    assert seconds(query) < 0.25
-    assert seconds(fetch) >= 0.29
-    assert fetch.attributes["trino.fetch.wait_ms"] >= 290
+    (fetch,) = fetch_spans(exporter)
+    assert seconds(fetch) == 3
+    assert fetch.attributes["trino.fetch.wait_ms"] == 3000
 
 
-def test_a_slow_reader_is_not_counted_as_waiting(instrument, connect, exporter):
+def test_a_slow_reader_is_not_counted_as_waiting(instrument, connect, exporter, clock):
     instrument()
     cursor = connect().cursor()
     cursor.execute(SELECT)
     for _ in cursor:
-        time.sleep(0.2)
+        clock.advance(2)
     (fetch,) = fetch_spans(exporter)
-    assert seconds(fetch) >= 0.39
-    assert fetch.attributes["trino.fetch.wait_ms"] < 200
+    assert seconds(fetch) == 4
+    assert fetch.attributes["trino.fetch.wait_ms"] == 0
 
 
 needs_context_manager = pytest.mark.skipif(
@@ -78,12 +98,12 @@ needs_context_manager = pytest.mark.skipif(
     "how",
     ["close", "cancel", pytest.param("with", marks=needs_context_manager), "drop", "execute"],
 )
-def test_partly_read_results(instrument, connect, exporter, how):
+def test_partly_read_results(instrument, connect, exporter, clock, how):
     instrument()
     cursor = connect().cursor()
     cursor.execute(SELECT)
     assert cursor.fetchone() == [1]
-    time.sleep(0.3)
+    clock.advance(60)
     if how == "with":
         with cursor:
             pass
@@ -98,7 +118,7 @@ def test_partly_read_results(instrument, connect, exporter, how):
     assert fetch.attributes["trino.fetch.rows"] == 1
     assert fetch.attributes["trino.fetch.exhausted"] is False
     assert fetch.attributes["trino.query_id"] == "query_1"
-    assert seconds(fetch) < 0.25  # ends at the last read, not at close
+    assert seconds(fetch) == 0  # ends at the last read, not at close
 
 
 def test_error_while_reading(instrument, connect, exporter):

@@ -4,21 +4,29 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  schedule:
+    # Weekly, because a new Trino or OpenTelemetry release can break this package.
+    - cron: "17 4 * * 1"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test:
+    name: test (py${{ matrix.python }}, ${{ matrix.resolution }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
+        python: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+        resolution: [highest]
         include:
-          - { python: "3.11", resolution: lowest-direct }
-          - { python: "3.11", resolution: highest }
-          - { python: "3.13", resolution: highest }
-          - { python: "3.14", resolution: highest }
+          - { python: "3.10", resolution: lowest-direct }
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -33,24 +41,61 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
       - run: uvx ruff check .
       - run: uvx ruff format --check .
+      - run: uv sync
+      - run: uv run --no-sync mypy
       - run: uv build
 
-  integration:
+  # opentelemetry-instrument must skip the package quietly in apps that don't use Trino.
+  without-trino:
     runs-on: ubuntu-latest
-    services:
-      trino:
-        image: trinodb/trino:latest
-        ports: ["8080:8080"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with:
           python-version: "3.13"
-      - run: uv sync
-      - name: Wait for Trino
-        run: timeout 180 sh -c 'until curl -sf localhost:8080/v1/info | grep -q "\"starting\":false"; do sleep 3; done'
-      - run: uv run --no-sync pytest -v -m integration
+      - run: uv venv
+      - run: uv pip install . opentelemetry-distro
+      - run: |
+          uv run --no-project opentelemetry-instrument python -c "print('app ran')" 2>&1 | tee output.txt
+          grep -q "app ran" output.txt
+          ! grep -qiE "traceback|failed" output.txt
         env:
-          TRINO_HOST: localhost
+          OTEL_TRACES_EXPORTER: none
+          OTEL_METRICS_EXPORTER: none
+          OTEL_LOGS_EXPORTER: none
+
+  integration:
+    name: integration (Trino ${{ matrix.trino }}, ${{ matrix.resolution }} client${{ matrix.retrieval == 'storage' && ', direct S3' || '' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { trino: latest, config: current, resolution: highest, retrieval: storage }
+          - { trino: latest, config: current, resolution: highest, retrieval: coordinator_proxy }
+          - { trino: latest, config: current, resolution: lowest-direct, retrieval: coordinator_proxy }
+          - { trino: "476", config: "476", resolution: highest, retrieval: coordinator_proxy }
+          - { trino: "440", config: "440", resolution: highest, retrieval: "" }
+    env:
+      TRINO_VERSION: ${{ matrix.trino }}
+      TRINO_CONFIG: ${{ matrix.config }}
+      RETRIEVAL_MODE: ${{ matrix.retrieval }}
+      TRINO_SPOOLING: ${{ matrix.retrieval != '' }}
+      TRINO_HOST: localhost
+      COMPOSE_FILE: tests/integration/compose.yaml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.13"
+      - run: uv sync --resolution ${{ matrix.resolution }}
+      - name: Resolve the storage host for direct downloads
+        run: echo "127.0.0.1 localstack" | sudo tee -a /etc/hosts
+      - run: docker compose up -d --wait --wait-timeout 240
+      - run: uv run --no-sync pytest -v -m integration
+      - if: failure()
+        run: docker compose logs --tail 150

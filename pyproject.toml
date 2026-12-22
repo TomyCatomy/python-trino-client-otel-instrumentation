@@ -25,6 +25,8 @@ trino = "trino_otel:TrinoInstrumentor"
 
 [dependency-groups]
 dev = [
+  "mypy >= 1.15",
+  "opentelemetry-distro >= 0.63b0",
   "opentelemetry-instrumentation-requests >= 0.63b0",
   "opentelemetry-sdk >= 1.42",
   "pytest >= 8",
@@ -42,6 +44,10 @@ packages = ["src/trino_otel"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["integration: needs a running Trino server (set TRINO_HOST)"]
+
+[tool.mypy]
+files = ["src"]
+ignore_missing_imports = true
 
 [tool.ruff]
 line-length = 100
